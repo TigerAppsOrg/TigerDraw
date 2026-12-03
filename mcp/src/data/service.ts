@@ -9,7 +9,7 @@ import {
   record,
   type Filters,
 } from "./normalize";
-import { parseReviews } from "./reviews";
+import { mergeReviews, parseReviews } from "./reviews";
 import {
   compare,
   DataError,
@@ -272,30 +272,36 @@ export class RoomService {
         this.api.invalidate("/get_reviews", reviewQuery);
         throw error;
       }
-      let source = fetched.source;
-      // Flask's legacy Maine alias queries the exact spelling "Forbes".
-      if (building.name === "Forbes" && parsed.parsed_count === 0) {
-        const legacyQuery = { building_name: "Forbes", room_no: room.room_no };
-        try {
-          const legacy = await this.api.get(
-            "/get_reviews",
-            legacyQuery,
-            z.string(),
-            deadline,
-          );
-          const legacyParsed = parseReviews(legacy.data);
-          if (legacyParsed.parsed_count) {
-            parsed = legacyParsed;
-            source = legacy.source;
+      const sources = [fetched.source];
+      // /get_reviews matches building_name exactly. Older rows are uppercase, but
+      // /submitReview stores the spelling the page sent (e.g. "Blair"), and Flask's
+      // Maine alias queries "Forbes". When the live count shows reviews are missing,
+      // also check those spellings and merge.
+      const expected = room.num_reviews;
+      if (expected === null ? parsed.parsed_count === 0 : parsed.parsed_count < expected) {
+        const spellings = [
+          ...new Set([building.api_name, building.name, ...(building.name === "Forbes" ? ["Forbes"] : [])]),
+        ].filter((name) => name !== building.review_name);
+        const parts = [parsed];
+        for (const name of spellings) {
+          const altQuery = { building_name: name, room_no: room.room_no };
+          try {
+            const alt = await this.api.get("/get_reviews", altQuery, z.string(), deadline);
+            const altParsed = parseReviews(alt.data);
+            if (altParsed.parsed_count) {
+              parts.push(altParsed);
+              sources.push(alt.source);
+            }
+          } catch {
+            this.api.invalidate("/get_reviews", altQuery);
+            room.warnings.push(
+              `Review lookup for spelling '${name}' was unavailable; reviews may be incomplete.`,
+            );
           }
-        } catch {
-          this.api.invalidate("/get_reviews", legacyQuery);
-          room.warnings.push(
-            "Legacy Forbes review lookup was unavailable; only uppercase lookup was verified.",
-          );
         }
+        if (parts.length > 1) parsed = mergeReviews(parts);
       }
-      reviews = { ...parsed, available: true, sources: [source] };
+      reviews = { ...parsed, available: true, sources };
       if (room.num_reviews !== null && room.num_reviews !== parsed.parsed_count)
         room.warnings.push(
           "Review statistics and parsed review count disagree; sources may have changed between requests.",

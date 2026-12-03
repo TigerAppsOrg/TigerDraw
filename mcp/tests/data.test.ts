@@ -178,6 +178,68 @@ describe("room queries", () => {
     expect(queries).toEqual(["FORBES", "Forbes"]);
     expect(result.reviews.parsed_count).toBe(1);
   });
+  test("reviews stored under the page spelling are merged with uppercase rows", async () => {
+    const base = await fixtureService();
+    const queries: string[] = [];
+    const api = new ApiClient({
+      retries: 0,
+      fetcher: async (input) => {
+        const url = new URL(String(input));
+        if (url.pathname === "/api/building_rooms")
+          return Response.json({
+            building: "Blair",
+            floors: { "0": [{ room_id: 578, room_no: "B41", num_reviews: 2 }] },
+          });
+        const name = url.searchParams.get("building_name")!;
+        queries.push(name);
+        const html =
+          name === "Blair"
+            ? maliciousReview
+            : maliciousReview.replace("Nov 04, 2026", "Oct 01, 2025").replace("4 / 5", "3 / 5");
+        return new Response(html, { headers: { "content-type": "text/html" } });
+      },
+    });
+    const result = await new RoomService(base.catalog, api).getRoom({
+      building: "blair",
+      room_no: "b41",
+    });
+    expect(queries).toEqual(["BLAIR", "Blair"]);
+    expect(result.reviews.parsed_count).toBe(2);
+    expect(
+      (result.reviews.reviews as { rating: number }[]).map((r) => r.rating),
+    ).toEqual([4, 3]);
+    expect(result.reviews.sources).toHaveLength(2);
+    expect(result.warnings).not.toContain(
+      "Review statistics and parsed review count disagree; sources may have changed between requests.",
+    );
+  });
+  test("a fresh caller does not inherit a nearly expired caller's request deadline", async () => {
+    let now = 1_000;
+    let calls = 0;
+    const api = new ApiClient({
+      retries: 0,
+      now: () => now,
+      fetcher: async (_input, init) => {
+        calls++;
+        const signal = init?.signal;
+        await new Promise((resolve, reject) => {
+          const t = setTimeout(resolve, 30);
+          signal?.addEventListener("abort", () => {
+            clearTimeout(t);
+            reject(new Error("aborted"));
+          });
+        });
+        return Response.json({ building: "Blair", floors: { "0": [{ room_id: 1, room_no: "B41" }] } });
+      },
+    });
+    const query = { building: "Blair" };
+    const schema = z.object({ building: z.string() }).passthrough();
+    const short = api.get("/api/building_rooms", query, schema, now + 1).catch((e) => e);
+    const fresh = api.get("/api/building_rooms", query, schema, now + 10_000);
+    expect((await fresh).data.building).toBe("Blair");
+    expect(calls).toBe(2);
+    await short;
+  });
   test("unknown rooms are distinct from unavailable live data", async () => {
     const { service } = await fixtureService();
     await expect(

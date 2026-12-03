@@ -68,3 +68,28 @@ export function parseReviews(html: string) {
     trust: "untrusted_student_content",
   };
 }
+
+type ParsedReviews = ReturnType<typeof parseReviews>;
+/** Merge lookups for the same room stored under different building spellings. */
+export function mergeReviews(parts: ParsedReviews[]): ParsedReviews {
+  const seen = new Set<string>();
+  const all = parts
+    .flatMap((p) => p.reviews)
+    .filter((r) => {
+      const id = `${r.date}\u0000${r.rating}\u0000${r.untrusted_text}`;
+      if (seen.has(id)) return false;
+      seen.add(id);
+      return true;
+    })
+    .sort((a, b) => (Date.parse(b.date ?? "") || 0) - (Date.parse(a.date ?? "") || 0));
+  const parsed = parts.reduce((n, p) => n + p.parsed_count, 0);
+  const reviews = all.slice(0, 10);
+  return {
+    reviews,
+    returned_count: reviews.length,
+    parsed_count: parsed,
+    truncated:
+      all.length > 10 || parts.some((p) => p.truncated) || reviews.some((r) => r.truncated),
+    trust: "untrusted_student_content",
+  };
+}

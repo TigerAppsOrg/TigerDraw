@@ -51,7 +51,10 @@ const routes = new Set(["/api/building_rooms", "/room_images", "/get_reviews"]);
 export class ApiClient {
   readonly baseUrl: string;
   private cache = new Map<string, Cached>();
-  private inFlight = new Map<string, Promise<Cached>>();
+  private inFlight = new Map<
+    string,
+    { promise: Promise<Cached>; deadline: number }
+  >();
   private options: Required<Omit<ClientOptions, "baseUrl">>;
   constructor(options: ClientOptions = {}) {
     const base = new URL(options.baseUrl ?? "https://draw.tigerapps.org");
@@ -94,12 +97,22 @@ export class ApiClient {
     let cached = this.cache.get(url);
     const hit = cached && cached.expires > this.options.now();
     if (!hit) {
-      let pending = this.inFlight.get(url);
-      if (!pending) {
-        pending = this.request(url, route === "/get_reviews", deadline);
-        this.inFlight.set(url, pending);
-        pending.finally(() => this.inFlight.delete(url)).catch(() => {});
+      // Join an identical in-flight request only if its timeout/retry budget is at
+      // least as long as ours; otherwise a nearly expired caller would cut short a
+      // fresh caller's request.
+      let entry = this.inFlight.get(url);
+      if (!entry || entry.deadline < deadline) {
+        const promise = this.request(url, route === "/get_reviews", deadline);
+        const created = { promise, deadline };
+        entry = created;
+        this.inFlight.set(url, created);
+        promise
+          .finally(() => {
+            if (this.inFlight.get(url) === created) this.inFlight.delete(url);
+          })
+          .catch(() => {});
       }
+      const pending = entry.promise;
       const remaining = deadline - this.options.now();
       if (remaining <= 0)
         throw new DataError(
